@@ -199,10 +199,10 @@ function finishClipboardWrite(
         request.generation === copyGeneration
         && promptOutput.value === request.prompt
     ) {
-        setTextIfChanged(
-            copyStatus,
-            succeeded ? "Prompt copied." : "Clipboard write failed.",
-        );
+        const resultMessage = succeeded
+            ? "Prompt copied."
+            : "Clipboard write failed.";
+        setTextIfChanged(copyStatus, resultMessage);
     }
     drainClipboardWrite();
 }
@@ -237,11 +237,13 @@ function drainClipboardWrite(): void {
             finishClipboardWrite(request, false);
             return;
         }
-        then.call(
-            write,
-            (): void => finishClipboardWrite(request, true),
-            (): void => finishClipboardWrite(request, false),
-        );
+        const onSuccess = (): void => {
+            finishClipboardWrite(request, true);
+        };
+        const onFailure = (): void => {
+            finishClipboardWrite(request, false);
+        };
+        then.call(write, onSuccess, onFailure);
     } catch {
         finishClipboardWrite(request, false);
     }
@@ -413,11 +415,10 @@ function discardLocalNavigationFragment(): boolean {
         return false;
     }
     try {
-        window.history.replaceState(
-            window.history.state,
-            "",
-            `${window.location.pathname}${window.location.search}`,
-        );
+        const currentPath = window.location.pathname;
+        const currentSearch = window.location.search;
+        const localUrl = `${currentPath}${currentSearch}`;
+        window.history.replaceState(window.history.state, "", localUrl);
     } catch {
         // The delayed reset below still contains late fragment scrolling.
     }
@@ -450,17 +451,12 @@ function setEditorShare(percent: number): void {
     if (!compact) {
         wideEditorShare = share;
     }
-    document.documentElement.style.setProperty("--editor-track", `${share}fr`);
-    document.documentElement.style.setProperty(
-        "--preview-track",
-        `${previewShare}fr`,
-    );
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--editor-track", `${share}fr`);
+    rootStyle.setProperty("--preview-track", `${previewShare}fr`);
     setAttributeIfChanged(divider, "aria-valuenow", String(share));
-    setAttributeIfChanged(
-        divider,
-        "aria-valuetext",
-        `${share}% source, ${previewShare}% preview`,
-    );
+    const dividerValue = `${share}% source, ${previewShare}% preview`;
+    setAttributeIfChanged(divider, "aria-valuetext", dividerValue);
 }
 
 function disableDividerPointerCapture(): void {
@@ -570,9 +566,8 @@ divider.addEventListener("click", (event): void => {
 
 divider.addEventListener("pointermove", (event): void => {
     if (dividerHasPointerCapture(event.pointerId)) {
-        setEditorShare(
-            shareFromPointer(event.clientX - activeDividerPointerOffsetX),
-        );
+        const pointerX = event.clientX - activeDividerPointerOffsetX;
+        setEditorShare(shareFromPointer(pointerX));
     }
 });
 
@@ -646,10 +641,9 @@ function setPreviewZoom(percent: number): void {
     if (!supportsPreviewZoom) {
         previewZoom = 100;
         setTextIfChanged(zoomReset, "100%");
-        setTextIfChanged(
-            zoomStatus,
-            "Preview zoom unavailable in this browser.",
-        );
+        const unavailableMessage =
+            "Preview zoom unavailable in this browser.";
+        setTextIfChanged(zoomStatus, unavailableMessage);
         setTextIfChanged(previewScale, "Preview · 100%");
         zoomOut.disabled = true;
         zoomReset.disabled = true;
@@ -658,10 +652,8 @@ function setPreviewZoom(percent: number): void {
     }
 
     previewZoom = Math.min(160, Math.max(60, percent));
-    document.documentElement.style.setProperty(
-        "--preview-zoom",
-        String(previewZoom / 100),
-    );
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--preview-zoom", String(previewZoom / 100));
     setTextIfChanged(zoomReset, `${previewZoom}%`);
     setTextIfChanged(zoomStatus, `Preview zoom ${previewZoom}%`);
     setTextIfChanged(previewScale, `Preview · ${previewZoom}%`);

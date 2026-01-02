@@ -1,0 +1,601 @@
+// Copyright:
+//   - Copyright © 2026 Alberto Villa Osorno.
+// SPDX-License-Identifier:
+//   - MIT
+// Confidential:
+//   - false
+// License-File:
+//   - LICENSE-MIT
+//
+// Boundary-Contract:
+// - Owns:
+//   - Browser-only workspace interaction and clipboard presentation.
+// - Must-Not:
+//   - Validate or reinterpret backend-owned notebook data.
+//   - Implement layout, rendering, diagnostics, or output compilation.
+// - Allows:
+//   - Inputs: User text entry and backend-presented prompt text.
+//   - Outputs: Character counts, local viewport controls, and clipboard writes.
+//   - Side effects: DOM updates, pointer capture, clipboard writes, and
+//     bfcache reloads.
+// - Split-When:
+//   - Backend transport wiring needs an independently testable adapter.
+// - Merge-When:
+//   - Browser interaction no longer has independent ownership.
+// - Summary:
+//   - Keeps the TypeScript client intentionally thin.
+// - Description:
+//   - Presents backend authority without duplicating its domain contracts.
+// - Usage:
+//   - Loaded by the localhost workspace document.
+// - Defaults:
+//   - Performs no network request and persists no browser state.
+//
+function requireElement(selector) {
+    const element = document.querySelector(selector);
+    if (element === null) {
+        throw new Error(`Missing required workspace element: ${selector}`);
+    }
+    return element;
+}
+function createGraphemeSegmenter() {
+    try {
+        if (typeof Intl === "undefined"
+            || typeof Intl.Segmenter !== "function") {
+            return null;
+        }
+        return new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    }
+    catch {
+        return null;
+    }
+}
+let graphemeSegmenter = createGraphemeSegmenter();
+function countText(value) {
+    if (graphemeSegmenter !== null) {
+        try {
+            let count = 0;
+            for (const _segment of graphemeSegmenter.segment(value)) {
+                count += 1;
+            }
+            return { count, unit: "character" };
+        }
+        catch {
+            graphemeSegmenter = null;
+            // Fall through to the code-point count below.
+        }
+    }
+    let count = 0;
+    for (const _codePoint of value) {
+        count += 1;
+    }
+    return { count, unit: "code point" };
+}
+function setTextIfChanged(element, value) {
+    if (element.textContent?.trim() !== value) {
+        element.textContent = value;
+    }
+}
+function setAttributeIfChanged(element, name, value) {
+    if (element.getAttribute(name) !== value) {
+        element.setAttribute(name, value);
+    }
+}
+function updateCharacterCount(input, output) {
+    const { count, unit } = countText(input.value);
+    const suffix = count === 1 ? unit : `${unit}s`;
+    setTextIfChanged(output, `${count} ${suffix}`);
+}
+function bindCharacterCount(input, output) {
+    input.addEventListener("input", () => {
+        updateCharacterCount(input, output);
+    });
+    updateCharacterCount(input, output);
+}
+const taskInput = requireElement("#task-input");
+const sourceInput = requireElement("#source-input");
+const candidateInput = requireElement("#candidate-input");
+const taskCount = requireElement("#task-count");
+const sourceCount = requireElement("#source-count");
+const candidateCount = requireElement("#candidate-count");
+const promptOutput = requireElement("#prompt-output");
+const copyPrompt = requireElement("#copy-prompt");
+const copyStatus = requireElement("#copy-status");
+const sessionStatus = requireElement("#session-status");
+let copyGeneration = 0;
+let clipboardWriteInFlight = false;
+let activeClipboardWrite = null;
+let pendingClipboardWrite = null;
+let presentedPromptValue = promptOutput.value;
+function getClipboardWrite() {
+    try {
+        const clipboard = navigator.clipboard;
+        const writeText = clipboard?.writeText;
+        if (typeof writeText !== "function") {
+            return null;
+        }
+        return writeText.bind(clipboard);
+    }
+    catch {
+        return null;
+    }
+}
+bindCharacterCount(taskInput, taskCount);
+bindCharacterCount(sourceInput, sourceCount);
+bindCharacterCount(candidateInput, candidateCount);
+function invalidateClipboardRequests() {
+    copyGeneration += 1;
+    pendingClipboardWrite = null;
+    if (activeClipboardWrite !== null) {
+        activeClipboardWrite.prompt = "";
+    }
+    return copyGeneration;
+}
+function syncPromptCopyState() {
+    const prompt = promptOutput.value;
+    const changed = prompt !== presentedPromptValue;
+    if (changed) {
+        presentedPromptValue = prompt;
+        invalidateClipboardRequests();
+    }
+    const available = prompt.length > 0;
+    promptOutput.disabled = !available;
+    copyPrompt.disabled = !available;
+    if (!available) {
+        setTextIfChanged(copyStatus, "Waiting for a prompt from the backend.");
+    }
+    else if (changed) {
+        setTextIfChanged(copyStatus, "");
+    }
+}
+promptOutput.addEventListener("input", syncPromptCopyState);
+syncPromptCopyState();
+function finishClipboardWrite(request, succeeded) {
+    if (activeClipboardWrite !== request) {
+        return;
+    }
+    clipboardWriteInFlight = false;
+    activeClipboardWrite = null;
+    if (request.generation === copyGeneration
+        && promptOutput.value === request.prompt) {
+        const resultMessage = succeeded
+            ? "Prompt copied."
+            : "Clipboard write failed.";
+        setTextIfChanged(copyStatus, resultMessage);
+    }
+    drainClipboardWrite();
+}
+function drainClipboardWrite() {
+    if (clipboardWriteInFlight || pendingClipboardWrite === null) {
+        return;
+    }
+    const request = pendingClipboardWrite;
+    pendingClipboardWrite = null;
+    if (request.generation !== copyGeneration
+        || promptOutput.value !== request.prompt) {
+        drainClipboardWrite();
+        return;
+    }
+    clipboardWriteInFlight = true;
+    activeClipboardWrite = request;
+    try {
+        const write = request.write(request.prompt);
+        if (write === null
+            || (typeof write !== "object" && typeof write !== "function")) {
+            finishClipboardWrite(request, false);
+            return;
+        }
+        const then = write.then;
+        if (typeof then !== "function") {
+            finishClipboardWrite(request, false);
+            return;
+        }
+        const onSuccess = () => {
+            finishClipboardWrite(request, true);
+        };
+        const onFailure = () => {
+            finishClipboardWrite(request, false);
+        };
+        then.call(write, onSuccess, onFailure);
+    }
+    catch {
+        finishClipboardWrite(request, false);
+    }
+}
+copyPrompt.addEventListener("click", () => {
+    const prompt = promptOutput.value;
+    if (prompt.length === 0) {
+        pendingClipboardWrite = null;
+        setTextIfChanged(copyStatus, "Waiting for a prompt from the backend.");
+        return;
+    }
+    if ((activeClipboardWrite?.generation === copyGeneration
+        && activeClipboardWrite.prompt === prompt)
+        || (pendingClipboardWrite?.generation === copyGeneration
+            && pendingClipboardWrite.prompt === prompt)) {
+        setTextIfChanged(copyStatus, "Copying prompt…");
+        return;
+    }
+    const generation = invalidateClipboardRequests();
+    const writeClipboard = getClipboardWrite();
+    if (writeClipboard === null) {
+        pendingClipboardWrite = null;
+        setTextIfChanged(copyStatus, "Clipboard access is unavailable.");
+        return;
+    }
+    setTextIfChanged(copyStatus, "Copying prompt…");
+    pendingClipboardWrite = {
+        generation,
+        prompt,
+        write: writeClipboard,
+    };
+    drainClipboardWrite();
+});
+const divider = requireElement("#workspace-divider");
+function browserSupportsDividerPointerCapture() {
+    try {
+        return typeof divider.setPointerCapture === "function"
+            && typeof divider.hasPointerCapture === "function"
+            && typeof divider.releasePointerCapture === "function";
+    }
+    catch {
+        return false;
+    }
+}
+let dividerPointerCaptureAvailable = browserSupportsDividerPointerCapture();
+function syncDividerPointerCapability() {
+    if (dividerPointerCaptureAvailable) {
+        divider.setAttribute("data-pointer-drag", "");
+    }
+    else {
+        divider.removeAttribute("data-pointer-drag");
+    }
+}
+syncDividerPointerCapability();
+const zoomOut = requireElement("#zoom-out");
+const zoomReset = requireElement("#zoom-reset");
+const zoomIn = requireElement("#zoom-in");
+const zoomStatus = requireElement("#zoom-status");
+const previewScale = requireElement("#preview-scale");
+const sourceEditorTitle = requireElement("#llm-editor-title");
+const sourcePanel = requireElement("#source-panel");
+const previewPanel = requireElement("#preview-panel");
+const pageStage = requireElement("#page-stage");
+const workspace = requireElement(".workspace-grid");
+function browserSupportsPreviewZoom() {
+    if (typeof CSS === "undefined") {
+        return false;
+    }
+    try {
+        return typeof CSS.supports === "function"
+            && CSS.supports("zoom", "1.1");
+    }
+    catch {
+        return false;
+    }
+}
+const supportsPreviewZoom = browserSupportsPreviewZoom();
+let wideEditorShare = 46;
+let activeDividerPointerId = null;
+let activeDividerPointerOffsetX = 0;
+function scrubBfcacheElement(element) {
+    for (const child of Array.from(element.childNodes)) {
+        if (child.nodeType !== Node.ELEMENT_NODE) {
+            child.textContent = "";
+        }
+    }
+    for (const attribute of Array.from(element.attributes)) {
+        element.removeAttributeNode(attribute);
+        attribute.value = "";
+    }
+    element.textContent = "";
+}
+function scrubBfcacheSubtree(root) {
+    const descendants = Array.from(root.querySelectorAll("*"));
+    for (const element of descendants.reverse()) {
+        scrubBfcacheElement(element);
+    }
+    scrubBfcacheElement(root);
+}
+function clearSessionText() {
+    taskInput.defaultValue = "";
+    taskInput.value = "";
+    sourceInput.defaultValue = "";
+    sourceInput.value = "";
+    promptOutput.defaultValue = "";
+    promptOutput.value = "";
+    presentedPromptValue = "";
+    candidateInput.defaultValue = "";
+    candidateInput.value = "";
+    taskInput.disabled = true;
+    sourceInput.disabled = true;
+    promptOutput.disabled = true;
+    candidateInput.disabled = true;
+    copyPrompt.disabled = true;
+    setTextIfChanged(copyStatus, "Waiting for a prompt from the backend.");
+    updateCharacterCount(taskInput, taskCount);
+    updateCharacterCount(sourceInput, sourceCount);
+    updateCharacterCount(candidateInput, candidateCount);
+}
+window.addEventListener("pagehide", (event) => {
+    invalidateClipboardRequests();
+    if (activeDividerPointerId !== null) {
+        releaseDividerPointer(activeDividerPointerId);
+    }
+    clearSessionText();
+    if (event.persisted) {
+        scrubBfcacheSubtree(workspace);
+    }
+});
+function resetLocalViewportState() {
+    sourcePanel.scrollTop = 0;
+    sourcePanel.scrollLeft = 0;
+    previewPanel.scrollTop = 0;
+    previewPanel.scrollLeft = 0;
+    pageStage.scrollTop = 0;
+    pageStage.scrollLeft = 0;
+}
+function discardLocalNavigationFragment() {
+    const hash = window.location.hash;
+    if (hash === "") {
+        return false;
+    }
+    let targetId;
+    try {
+        targetId = decodeURIComponent(hash.slice(1));
+    }
+    catch {
+        return false;
+    }
+    if (document.getElementById(targetId) === null) {
+        return false;
+    }
+    try {
+        const currentPath = window.location.pathname;
+        const currentSearch = window.location.search;
+        const localUrl = `${currentPath}${currentSearch}`;
+        window.history.replaceState(window.history.state, "", localUrl);
+    }
+    catch {
+        // The delayed reset below still contains late fragment scrolling.
+    }
+    return true;
+}
+window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+        window.location.reload();
+        return;
+    }
+    const hadLocalNavigationFragment = discardLocalNavigationFragment();
+    resetLocalViewportState();
+    if (hadLocalNavigationFragment) {
+        window.setTimeout(resetLocalViewportState, 0);
+    }
+});
+function isCompactWorkspace() {
+    return window.innerWidth <= 480;
+}
+function setEditorShare(percent) {
+    const compact = isCompactWorkspace();
+    const minimum = compact ? 50 : 35;
+    const maximum = compact ? 50 : 65;
+    const clamped = Math.min(maximum, Math.max(minimum, percent));
+    const share = Math.round(clamped * 10) / 10;
+    const previewShare = Math.round((100 - share) * 10) / 10;
+    if (!compact) {
+        wideEditorShare = share;
+    }
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--editor-track", `${share}fr`);
+    rootStyle.setProperty("--preview-track", `${previewShare}fr`);
+    setAttributeIfChanged(divider, "aria-valuenow", String(share));
+    const dividerValue = `${share}% source, ${previewShare}% preview`;
+    setAttributeIfChanged(divider, "aria-valuetext", dividerValue);
+}
+function disableDividerPointerCapture() {
+    dividerPointerCaptureAvailable = false;
+    syncDividerPointerCapability();
+}
+function dividerHasPointerCapture(pointerId) {
+    if (!dividerPointerCaptureAvailable) {
+        return false;
+    }
+    try {
+        return divider.hasPointerCapture(pointerId);
+    }
+    catch {
+        disableDividerPointerCapture();
+        return false;
+    }
+}
+function releaseDividerPointer(pointerId) {
+    try {
+        if (dividerHasPointerCapture(pointerId)) {
+            divider.releasePointerCapture(pointerId);
+        }
+    }
+    catch {
+        disableDividerPointerCapture();
+    }
+    if (activeDividerPointerId === pointerId) {
+        activeDividerPointerId = null;
+        activeDividerPointerOffsetX = 0;
+    }
+}
+function syncDividerAvailability() {
+    if (isCompactWorkspace()) {
+        if (activeDividerPointerId !== null) {
+            releaseDividerPointer(activeDividerPointerId);
+        }
+        setAttributeIfChanged(divider, "aria-valuemin", "50");
+        setAttributeIfChanged(divider, "aria-valuemax", "50");
+        setAttributeIfChanged(divider, "aria-disabled", "true");
+        setAttributeIfChanged(divider, "tabindex", "-1");
+        setEditorShare(50);
+        if (document.activeElement === divider) {
+            sourceEditorTitle.focus();
+        }
+        return;
+    }
+    setAttributeIfChanged(divider, "aria-valuemin", "35");
+    setAttributeIfChanged(divider, "aria-valuemax", "65");
+    divider.removeAttribute("aria-disabled");
+    setAttributeIfChanged(divider, "tabindex", "0");
+    setEditorShare(wideEditorShare);
+}
+function shareFromPointer(clientX) {
+    const workspaceBounds = workspace.getBoundingClientRect();
+    const dividerWidth = divider.getBoundingClientRect().width;
+    const panelWidth = workspaceBounds.width - dividerWidth;
+    const sourceWidth = clientX - workspaceBounds.left - dividerWidth / 2;
+    return (sourceWidth / panelWidth) * 100;
+}
+divider.addEventListener("pointerdown", (event) => {
+    if (divider.getAttribute("aria-disabled") === "true"
+        || activeDividerPointerId !== null
+        || !event.isPrimary
+        || event.button !== 0) {
+        return;
+    }
+    if (!dividerPointerCaptureAvailable) {
+        return;
+    }
+    const dividerBounds = divider.getBoundingClientRect();
+    const dividerCenter = dividerBounds.left + dividerBounds.width / 2;
+    activeDividerPointerOffsetX = event.clientX - dividerCenter;
+    try {
+        divider.setPointerCapture(event.pointerId);
+    }
+    catch {
+        disableDividerPointerCapture();
+        return;
+    }
+    if (!dividerHasPointerCapture(event.pointerId)) {
+        disableDividerPointerCapture();
+        activeDividerPointerOffsetX = 0;
+        return;
+    }
+    divider.focus();
+    event.preventDefault();
+    activeDividerPointerId = event.pointerId;
+});
+divider.addEventListener("click", (event) => {
+    if (dividerPointerCaptureAvailable
+        || divider.getAttribute("aria-disabled") === "true"
+        || event.detail === 0) {
+        return;
+    }
+    divider.focus();
+    setEditorShare(shareFromPointer(event.clientX));
+});
+divider.addEventListener("pointermove", (event) => {
+    if (dividerHasPointerCapture(event.pointerId)) {
+        const pointerX = event.clientX - activeDividerPointerOffsetX;
+        setEditorShare(shareFromPointer(pointerX));
+    }
+});
+function finishDividerPointer(event) {
+    releaseDividerPointer(event.pointerId);
+}
+divider.addEventListener("pointerup", finishDividerPointer);
+divider.addEventListener("pointercancel", finishDividerPointer);
+window.addEventListener("blur", () => {
+    if (activeDividerPointerId !== null) {
+        releaseDividerPointer(activeDividerPointerId);
+    }
+});
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden"
+        && activeDividerPointerId !== null) {
+        releaseDividerPointer(activeDividerPointerId);
+    }
+});
+divider.addEventListener("lostpointercapture", (event) => {
+    if (activeDividerPointerId === event.pointerId) {
+        activeDividerPointerId = null;
+        activeDividerPointerOffsetX = 0;
+    }
+});
+divider.addEventListener("keydown", (event) => {
+    if (divider.getAttribute("aria-disabled") === "true"
+        || event.altKey
+        || event.ctrlKey
+        || event.metaKey
+        || event.shiftKey) {
+        return;
+    }
+    const current = Number(divider.getAttribute("aria-valuenow") ?? "46");
+    if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setEditorShare(current - 2);
+    }
+    else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setEditorShare(current + 2);
+    }
+    else if (event.key === "Home") {
+        event.preventDefault();
+        setEditorShare(35);
+    }
+    else if (event.key === "End") {
+        event.preventDefault();
+        setEditorShare(65);
+    }
+});
+function handleViewportResize() {
+    if (activeDividerPointerId !== null) {
+        releaseDividerPointer(activeDividerPointerId);
+    }
+    syncDividerAvailability();
+}
+window.addEventListener("resize", handleViewportResize);
+syncDividerAvailability();
+let previewZoom = 100;
+function setPreviewZoom(percent) {
+    const previousZoom = previewZoom;
+    const focusedControl = document.activeElement;
+    if (!supportsPreviewZoom) {
+        previewZoom = 100;
+        setTextIfChanged(zoomReset, "100%");
+        const unavailableMessage = "Preview zoom unavailable in this browser.";
+        setTextIfChanged(zoomStatus, unavailableMessage);
+        setTextIfChanged(previewScale, "Preview · 100%");
+        zoomOut.disabled = true;
+        zoomReset.disabled = true;
+        zoomIn.disabled = true;
+        return;
+    }
+    previewZoom = Math.min(160, Math.max(60, percent));
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--preview-zoom", String(previewZoom / 100));
+    setTextIfChanged(zoomReset, `${previewZoom}%`);
+    setTextIfChanged(zoomStatus, `Preview zoom ${previewZoom}%`);
+    setTextIfChanged(previewScale, `Preview · ${previewZoom}%`);
+    zoomOut.disabled = previewZoom <= 60;
+    zoomReset.disabled = previewZoom === 100;
+    zoomIn.disabled = previewZoom >= 160;
+    if ((focusedControl === zoomOut && zoomOut.disabled)
+        || (focusedControl === zoomIn && zoomIn.disabled)) {
+        zoomReset.focus();
+    }
+    else if (focusedControl === zoomReset && zoomReset.disabled) {
+        if (previousZoom > 100) {
+            zoomIn.focus();
+        }
+        else if (previousZoom < 100) {
+            zoomOut.focus();
+        }
+    }
+}
+zoomOut.addEventListener("click", () => {
+    setPreviewZoom(previewZoom - 10);
+});
+zoomReset.addEventListener("click", () => {
+    setPreviewZoom(100);
+});
+zoomIn.addEventListener("click", () => {
+    setPreviewZoom(previewZoom + 10);
+});
+setPreviewZoom(100);
+setTextIfChanged(sessionStatus, "Frontend ready · waiting for backend session");
+export {};
