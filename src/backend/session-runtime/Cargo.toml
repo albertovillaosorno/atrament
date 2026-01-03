@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 license = "MIT"
 
+[dependencies]
+atrament_session_handshake_port = { path = "../session-handshake-port" }
+
 [lib]
 path = "adapter-inbound/lib.rs"
 
